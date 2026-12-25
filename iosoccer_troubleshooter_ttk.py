@@ -1,25 +1,32 @@
 import os
 import re
 import shutil
+import sys
 import textwrap
+import tkinter as tk
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
-import tkinter as tk
+from pathlib import Path, PureWindowsPath
 from tkinter import filedialog, messagebox, simpledialog
-from typing import List, Optional, Tuple
 from urllib.parse import quote
-import winreg
 
 import ttkbootstrap as tb
 from ttkbootstrap.widgets.scrolled import ScrolledText
 
+try:
+    import winreg
+except ImportError:  # pragma: no cover - Windows-only stdlib module
+    winreg = None
+
 APP_TITLE = "IOSoccer Troubleshooter"
-REGISTRY_DISPLAY_PATH = r"Computer\\HKEY_CURRENT_USER\\Software\\Valve\\Source\\iosoccer"
-REGISTRY_SUBKEY_PATH = r"Software\\Valve\\Source\\iosoccer"
+REGISTRY_DISPLAY_PATH = r"Computer\HKEY_CURRENT_USER\Software\Valve\Source\iosoccer"
+REGISTRY_SUBKEY_PATH = r"Software\Valve\Source\iosoccer"
 COMMON_SAFE_PARAMS = "-h 768 -w 1024 -windowed"
 BORDERLESS_PARAMS = "-noborder -window"
-CFG_TEMPLATE_SOURCE_PATH = r"D:\SteamLibrary\steamapps\common\IOSoccer\iosoccer\cfg\config.cfg"
+LAUNCH_PARAM_CLIPBOARD_TEXT = (
+    f"Safe mode: {COMMON_SAFE_PARAMS}\n"
+    f"Borderless: {BORDERLESS_PARAMS}"
+)
 CFG_TEMPLATE_CONTENT = """cfgver "1"
 unbindall
 bind "0" "slot0"
@@ -82,27 +89,95 @@ rate "100000"
 cl_cmdrate "100"
 cl_updaterate "100"
 """
-APP_BG = "#0B1220"
-SIDEBAR_BG = "#0F172A"
-CARD_BG = "#111827"
-BORDER_COLOR = "#223047"
-TEXT_PRIMARY = "#E5E7EB"
-TEXT_MUTED = "#94A3B8"
-TEXT_ACCENT = "#7DD3FC"
+
+
+def is_safe_iosoccer_install_dir(path: str) -> bool:
+    """Return True only for ...\\steamapps\\common\\IOSoccer."""
+    parts = [part.lower() for part in PureWindowsPath(path.replace("/", "\\")).parts]
+    return (
+        len(parts) >= 3
+        and parts[-1] == "iosoccer"
+        and parts[-2] == "common"
+        and parts[-3] == "steamapps"
+    )
+
+
+def cfg_template_candidates(install_dir: str | None) -> list[str]:
+    if not install_dir:
+        return []
+    return [
+        os.path.join(install_dir, "iosoccer", "cfg", "config_default.cfg"),
+        os.path.join(install_dir, "cfg", "config_default.cfg"),
+    ]
+
+
+def extract_vdf_value(text: str, key: str) -> str | None:
+    match = re.search(rf'"{re.escape(key)}"\s*"([^"]+)"', text, flags=re.IGNORECASE)
+    if match:
+        return match.group(1)
+    return None
+
+
+def read_text_file(path: str) -> str:
+    if not os.path.isfile(path):
+        return ""
+
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return ""
+
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings = ("utf-16", "utf-8-sig", "utf-8", "cp1252", "latin-1")
+    else:
+        encodings = ("utf-8-sig", "utf-8", "cp1252", "latin-1")
+
+    for encoding in encodings:
+        try:
+            return raw.decode(encoding)
+        except UnicodeError:
+            continue
+    return ""
+
+
+def read_text_with_encoding(path: str) -> tuple[str, str]:
+    if not os.path.isfile(path):
+        return "", "utf-8"
+
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return "", "utf-8"
+
+    if raw.startswith(b"\xef\xbb\xbf"):
+        encodings = ("utf-8-sig", "utf-8", "cp1252", "latin-1")
+    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings = ("utf-16", "utf-8-sig", "utf-8", "cp1252", "latin-1")
+    else:
+        encodings = ("utf-8", "cp1252", "latin-1")
+
+    for encoding in encodings:
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeError:
+            continue
+    return "", "utf-8"
 
 
 @dataclass
 class HelpSection:
     title: str
-    body: List[str]
+    body: list[str]
 
 
 @dataclass
 class SteamDiscovery:
-    steam_path: Optional[str] = None
-    app_id: Optional[str] = None
-    install_dir: Optional[str] = None
-    manifest_path: Optional[str] = None
+    steam_path: str | None = None
+    app_id: str | None = None
+    install_dir: str | None = None
+    manifest_path: str | None = None
 
 
 SECTIONS = [
@@ -174,7 +249,7 @@ class IOSoccerTroubleshooter:
         self.root.configure(bg="#0A101A")
 
         self.discovery = SteamDiscovery()
-        self._section_buttons: List[tb.Button] = []
+        self._section_buttons: list[tb.Button] = []
 
         self._build_layout()
         self._show_section(0)
@@ -448,7 +523,7 @@ class IOSoccerTroubleshooter:
 
         self.credit_label = tk.Label(
             docs_card,
-            text="Mady by syrox",
+            text="Made by syrox",
             bg="#0F1726",
             fg="#5E6D84",
             font=("Segoe UI", 8),
@@ -503,9 +578,8 @@ class IOSoccerTroubleshooter:
         widget.configure(state="disabled")
 
     def _copy_launch_params(self) -> None:
-        params = f"{COMMON_SAFE_PARAMS} {BORDERLESS_PARAMS}"
         self.root.clipboard_clear()
-        self.root.clipboard_append(params)
+        self.root.clipboard_append(LAUNCH_PARAM_CLIPBOARD_TEXT)
         self._set_status("Copied launch parameters to clipboard.", "success")
 
     def _scan_steam(self) -> None:
@@ -544,16 +618,17 @@ class IOSoccerTroubleshooter:
                 continue
 
             for manifest in sorted(appmanifest_dir.glob("appmanifest_*.acf")):
-                text = self._read_text_file(str(manifest))
+                text = read_text_file(str(manifest))
                 if not text:
                     continue
 
-                if not re.search(r'"name"\s*"iosoccer"', text, flags=re.IGNORECASE):
-                    if not re.search(r'"installdir"\s*"iosoccer"', text, flags=re.IGNORECASE):
-                        continue
+                name_match = re.search(r'"name"\s*"iosoccer"', text, flags=re.IGNORECASE)
+                install_match = re.search(r'"installdir"\s*"iosoccer"', text, flags=re.IGNORECASE)
+                if not name_match and not install_match:
+                    continue
 
-                app_id = self._extract_vdf_value(text, "appid")
-                install_dir_name = self._extract_vdf_value(text, "installdir") or "IOSoccer"
+                app_id = extract_vdf_value(text, "appid")
+                install_dir_name = extract_vdf_value(text, "installdir") or "IOSoccer"
 
                 result.app_id = app_id
                 result.manifest_path = str(manifest)
@@ -568,7 +643,10 @@ class IOSoccerTroubleshooter:
 
         return result
 
-    def _find_steam_path(self) -> Optional[str]:
+    def _find_steam_path(self) -> str | None:
+        if winreg is None:
+            return None
+
         lookups = [
             (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
@@ -589,8 +667,8 @@ class IOSoccerTroubleshooter:
 
         return None
 
-    def _collect_steam_libraries(self, steam_path: str) -> List[str]:
-        libraries: List[str] = []
+    def _collect_steam_libraries(self, steam_path: str) -> list[str]:
+        libraries: list[str] = []
         seen = set()
 
         def add_path(raw_path: str) -> None:
@@ -603,35 +681,14 @@ class IOSoccerTroubleshooter:
         add_path(steam_path)
 
         lib_file = os.path.join(steam_path, "steamapps", "libraryfolders.vdf")
-        text = self._read_text_file(lib_file)
+        text = read_text_file(lib_file)
         if text:
             for path_value in re.findall(r'"path"\s*"([^"]+)"', text, flags=re.IGNORECASE):
                 add_path(path_value)
 
         return libraries
 
-    @staticmethod
-    def _extract_vdf_value(text: str, key: str) -> Optional[str]:
-        match = re.search(rf'"{re.escape(key)}"\s*"([^"]+)"', text, flags=re.IGNORECASE)
-        if match:
-            return match.group(1)
-        return None
-
-    @staticmethod
-    def _read_text_file(path: str) -> str:
-        if not os.path.isfile(path):
-            return ""
-        for encoding in ("utf-8", "utf-16", "cp1252", "latin-1"):
-            try:
-                with open(path, "r", encoding=encoding) as handle:
-                    return handle.read()
-            except UnicodeError:
-                continue
-            except OSError:
-                return ""
-        return ""
-
-    def _ensure_app_id(self) -> Optional[str]:
+    def _ensure_app_id(self) -> str | None:
         if self.discovery.app_id and self.discovery.app_id.isdigit():
             return self.discovery.app_id
 
@@ -652,7 +709,7 @@ class IOSoccerTroubleshooter:
         messagebox.showwarning(APP_TITLE, "App ID is required for Steam actions.", parent=self.root)
         return None
 
-    def _ensure_install_dir(self) -> Optional[str]:
+    def _ensure_install_dir(self) -> str | None:
         if self.discovery.install_dir and os.path.isdir(self.discovery.install_dir):
             return self.discovery.install_dir
 
@@ -725,13 +782,17 @@ class IOSoccerTroubleshooter:
 
     @staticmethod
     def _registry_key_exists() -> bool:
+        if winreg is None:
+            return False
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_SUBKEY_PATH, 0, winreg.KEY_READ):
                 return True
-        except FileNotFoundError:
+        except OSError:
             return False
 
     def _delete_registry_tree(self, root: int, subkey: str) -> None:
+        if winreg is None:
+            raise OSError("Registry access is only available on Windows.")
         with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
             while True:
                 try:
@@ -742,6 +803,11 @@ class IOSoccerTroubleshooter:
         winreg.DeleteKey(root, subkey)
 
     def _prompt_registry_reset(self) -> None:
+        if winreg is None:
+            messagebox.showerror(APP_TITLE, "Registry actions require Windows.", parent=self.root)
+            self._set_status("Registry actions require Windows.", "error")
+            return
+
         if not self._registry_key_exists():
             messagebox.showinfo(APP_TITLE, "Registry key not found. Nothing to delete.", parent=self.root)
             self._set_status("Registry key was already absent.", "info")
@@ -786,11 +852,12 @@ class IOSoccerTroubleshooter:
     def _set_mat_queue_mode_default(self) -> None:
         self._set_mat_queue_mode("-1")
 
-    def _get_cfg_template_text(self) -> Tuple[str, str]:
-        if os.path.isfile(CFG_TEMPLATE_SOURCE_PATH):
-            content, _ = self._read_text_with_encoding(CFG_TEMPLATE_SOURCE_PATH)
-            if content.strip():
-                return content, CFG_TEMPLATE_SOURCE_PATH
+    def _get_cfg_template_text(self) -> tuple[str, str]:
+        for candidate in cfg_template_candidates(self.discovery.install_dir):
+            if os.path.isfile(candidate):
+                content, _ = read_text_with_encoding(candidate)
+                if content.strip():
+                    return content, candidate
         return CFG_TEMPLATE_CONTENT, "embedded template"
 
     def _reset_cfg_from_template(self) -> None:
@@ -836,7 +903,7 @@ class IOSoccerTroubleshooter:
         if not config_path:
             return
 
-        content, encoding = self._read_text_with_encoding(config_path)
+        content, encoding = read_text_with_encoding(config_path)
         newline = "\r\n" if "\r\n" in content else "\n"
         replacement = f'mat_queue_mode "{value}"'
         pattern = re.compile(r"^\s*mat_queue_mode\b.*$", flags=re.IGNORECASE | re.MULTILINE)
@@ -864,7 +931,7 @@ class IOSoccerTroubleshooter:
             messagebox.showerror(APP_TITLE, f"Could not update config file.\n\n{err}", parent=self.root)
             self._set_status("Failed to update config.cfg.", "error")
 
-    def _find_or_create_config_path(self) -> Optional[str]:
+    def _find_or_create_config_path(self) -> str | None:
         install_dir = self._ensure_install_dir()
         if not install_dir:
             return None
@@ -897,22 +964,6 @@ class IOSoccerTroubleshooter:
         self._set_status("Config path could not be resolved.", "warning")
         return None
 
-    @staticmethod
-    def _read_text_with_encoding(path: str) -> Tuple[str, str]:
-        if not os.path.isfile(path):
-            return "", "utf-8"
-
-        for encoding in ("utf-8", "cp1252", "latin-1"):
-            try:
-                with open(path, "r", encoding=encoding) as handle:
-                    return handle.read(), encoding
-            except UnicodeError:
-                continue
-            except OSError:
-                break
-
-        return "", "utf-8"
-
     def _delete_game_folder(self) -> None:
         install_dir = self._ensure_install_dir()
         if not install_dir:
@@ -924,9 +975,7 @@ class IOSoccerTroubleshooter:
             self._set_status("Install folder is missing, nothing deleted.", "warning")
             return
 
-        lowered_parts = [part.lower() for part in folder.parts]
-        safe_location = folder.name.lower() == "iosoccer" and "steamapps" in lowered_parts and "common" in lowered_parts
-        if not safe_location:
+        if not is_safe_iosoccer_install_dir(str(folder)):
             messagebox.showerror(
                 APP_TITLE,
                 "Safety check failed. Folder must be ...\\steamapps\\common\\IOSoccer.",
@@ -968,4 +1017,6 @@ class IOSoccerTroubleshooter:
 
 
 if __name__ == "__main__":
+    if sys.platform != "win32":
+        raise SystemExit("IOSoccer Troubleshooter runs on Windows only.")
     IOSoccerTroubleshooter().run()
